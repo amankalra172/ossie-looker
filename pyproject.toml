@@ -49,7 +49,7 @@ ossie-looker = "ossie_looker.cli:main"
 
 [project.urls]
 homepage = "https://ossie.apache.org/"
-repository = "https://github.com/apache/ossie-converters/"
+repository = "https://github.com/amankalra172/ossie-looker"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/ossie_looker"]
