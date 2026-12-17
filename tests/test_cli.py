@@ -35,7 +35,7 @@ def test_import_writes_yaml(tmp_path, capsys):
 
 def test_import_defaults_to_stdout(capsys):
     assert main(["import", "-i", os.path.join(FIXTURES, "ecommerce")]) == 0
-    assert yaml.safe_load(capsys.readouterr().out)["version"] == "0.2.0.dev0"
+    assert yaml.safe_load(capsys.readouterr().out)["version"] == "0.3.0.dev0"
 
 
 def test_missing_directory_reports_error(tmp_path, capsys):

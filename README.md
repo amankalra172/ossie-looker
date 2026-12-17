@@ -20,7 +20,7 @@
 # Ossie ↔ Looker (LookML) Converter
 
 Converts a Looker [LookML](https://cloud.google.com/looker/docs/lookml-terms-and-concepts)
-project into an Apache Ossie semantic model (`0.2.0.dev0`, flat one-model-per-document format).
+project into an Apache Ossie semantic model (`0.3.0.dev0`, flat one-model-per-document format).
 
 **Status:** LookML → Ossie import only. Ossie → LookML export is covered separately by
 [apache/ossie#144](https://github.com/apache/ossie/pull/144) and is planned for this package once
@@ -41,7 +41,7 @@ ossie_yaml = convert_looker_to_ossie({"shop.model.lkml": "...", "orders.view.lkm
 ```
 
 Anything that cannot be converted is skipped with a `Warning: [entity] ...` line on stderr and
-recorded under `custom_extensions[LOOKER]` → `unmapped` / `unmapped_joins` so nothing is lost silently.
+recorded under `nonportable_extensions[LOOKER]` → `unmapped` / `unmapped_joins` so nothing is lost silently.
 
 ## Mapping
 
@@ -50,14 +50,14 @@ recorded under `custom_extensions[LOOKER]` → `unmapped` / `unmapped_joins` so 
 | `*.model.lkml` name | model `name` | `--name` overrides |
 | explore `description` | model `description` | only when exactly one explore has one |
 | `view` | dataset | `sql_table_name` → `source` (backticks stripped); `derived_table.sql` → `source`; otherwise the view name, as LookML defaults |
-| `dimension` | field | `${TABLE}.col` → `col`, `${field}` → `field`, `${view.field}` → `view.field` |
+| `dimension` | field | `${TABLE}.col` → `col`, `${field}` → inlined, `${view.field}` → `view.field`; `case:` → `CASE WHEN ...` |
 | `dimension_group` (`type: time`) | one field named after the group | `datatype`: `date` → `Date`; `timestamp`/`datetime` → `DateTimeTz`, or `DateTime` with `convert_tz: no`; `epoch`/`yyyymmdd` → `Integer` with `is_time: true`. Timeframes are kept in the extension |
-| `primary_key: yes` | dataset `primary_key` | composite keys supported |
+| `primary_key: yes` | dataset `primary_key` | declared field names (composite keys supported) |
 | dimension `type` | `datatype` | `string`/`tier`/`bin`/`zipcode` → `String`, `number`/`distance`/`duration` → `Decimal`, `yesno` → `Boolean`, `date`, `time`/`date_time` → `Date`/`DateTime`, other → `Opaque` |
 | `description`, `label` | `description`, `label` | |
 | `measure` | metric | see below |
-| explore `join` | relationship | equi-joins only, see below |
-| everything else (`hidden`, `value_format*`, `drill_fields`, `tags`, `group_label`, timeframes, explores, `connection`, `include`, …) | `custom_extensions[LOOKER]` | JSON in `data` |
+| explore `join` | relationship | equi-joins only, using declared field names and `cardinality` |
+| everything else (`hidden`, `value_format*`, `drill_fields`, `tags`, `group_label`, timeframes, explores, `connection`, `include`, …) | `nonportable_extensions[LOOKER]` | structured object in `data` |
 
 ### Measures
 
@@ -77,8 +77,8 @@ Measures with simple `filters: [dim: "value"]` become `AGG(...) FILTER (WHERE vi
 
 A join becomes a relationship when `sql_on` is a conjunction of `${a.x} = ${b.y}` equalities, or when
 `foreign_key` is used with a single-column primary key. `many_to_one` / `one_to_one` put the joined
-view on the *to* side; `one_to_many` reverses it. Columns are the underlying table columns where the
-dimension is a plain `${TABLE}.col`. Equivalent joins repeated across explores are merged.
+view on the *to* side; `one_to_many` reverses it. Columns use the declared dataset field names.
+Equivalent joins repeated across explores are merged.
 
 ## Limitations
 

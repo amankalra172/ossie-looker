@@ -37,6 +37,7 @@ import yaml
 from ._common import (
     ConversionError,
     DIALECT_ANSI,
+    OSSIE_SQL_DIALECT,
     OSSIE_VERSION,
     UnresolvedReference,
     clean_sql,
@@ -64,6 +65,12 @@ _ON_TERM_RE = re.compile(
     r"\$\{\s*([A-Za-z_]\w*)\.([A-Za-z_]\w*)\s*\}\s*$"
 )
 _FILTER_LITERAL_RE = re.compile(r"^[A-Za-z0-9_ ]+$")
+_LOOKER_SPECIAL_FILTER_RE = re.compile(
+    r"^(?:null|not\s+null|empty|today|yesterday|tomorrow|"
+    r"(?:this|last|next|past)\s+.+|"
+    r"\d+\s+(?:second|minute|hour|day|week|month|quarter|year)s?(?:\s+ago)?)$",
+    re.IGNORECASE,
+)
 
 
 def convert_looker_to_ossie(files, model_name=None, dialect=None):
@@ -92,13 +99,26 @@ def convert_looker_to_ossie(files, model_name=None, dialect=None):
             name = v.get("name", "")
             if name.startswith("+"):
                 warn(f"view '{name[1:]}'", "refinements are not applied; "
-                                          "preserved in custom_extensions only")
+                                          "preserved in nonportable_extensions only")
                 ref_notes.append(v)
             elif name in views:
                 warn(f"view '{name}'", f"defined again in '{fname}'; keeping the first")
             else:
+                if "extends" in v or "extends__all" in v:
+                    warn(f"view '{name}'", "extends is not resolved; "
+                                              "preserved in nonportable_extensions only")
                 views[name] = v
-        explores.extend(parsed.get("explores", []))
+        for e in parsed.get("explores", []):
+            ename = e.get("name", "")
+            if ename.startswith("+"):
+                warn(f"explore '{ename[1:]}'", "refinements are not applied; "
+                                               "preserved in nonportable_extensions only")
+                ref_notes.append(e)
+            else:
+                if "extends" in e or "extends__all" in e:
+                    warn(f"explore '{ename}'", "extends is not resolved; "
+                                               "preserved in nonportable_extensions only")
+                explores.append(e)
 
     if not views:
         raise ConversionError("no views found in the LookML files")
@@ -133,7 +153,7 @@ def convert_looker_to_ossie(files, model_name=None, dialect=None):
     if join_notes:
         ext["unmapped_joins"] = join_notes
     if ext:
-        model["custom_extensions"] = [extension(ext)]
+        model["nonportable_extensions"] = [extension(ext)]
     return yaml.safe_dump(model, sort_keys=False, default_flow_style=False,
                           allow_unicode=True, width=100)
 
@@ -155,25 +175,40 @@ class _Context:
         self._measures = {}      # (view, name) -> measure dict
         self._metric_names = {}  # (view, name) -> Ossie metric name
         self._inlining = []      # guards `type: number` measure cycles
-        self.pk = {}             # view -> primary-key columns
-        self.columns = {}        # (view, field) -> underlying column/field name
+        self._dims = {}          # (view, name) -> dimension dict
+        self._dim_sql = {}       # (view, name) -> resolved source-column SQL
+        self._inlining_dims = [] # guards sibling dimension cycles
+        self.pk = {}             # view -> primary-key field names
+        self.fields = {}         # view -> set of emitted Ossie field names
         self.dim_types = {}      # (view, field) -> LookML dimension type
         for vname, v in views.items():
             for m in v.get("measures", []):
                 self._measures[(vname, m["name"])] = m
+            for d in v.get("dimensions", []):
+                self._dims[(vname, d["name"])] = d
             for d in v.get("dimensions", []) + v.get("dimension_groups", []):
                 self.dim_types[(vname, d["name"])] = d.get("type", "string")
         self._name_metrics()
 
     def _expr(self, sql):
-        return {"dialects": [{"dialect": self.dialect, "expression": sql}]}
+        if self.dialect == OSSIE_SQL_DIALECT:
+            return {"sql": sql}
+        return {"nonportable_dialects": [{"dialect": self.dialect, "expression": sql}]}
 
     def _name_metrics(self):
         counts = {}
         for (_, name) in self._measures:
             counts[name] = counts.get(name, 0) + 1
+        used = set()
         for (view, name) in self._measures:
-            self._metric_names[(view, name)] = name if counts[name] == 1 else f"{view}_{name}"
+            base = name if counts[name] == 1 else f"{view}_{name}"
+            final = base
+            suffix = 2
+            while final in used:
+                final = f"{base}_{suffix}"
+                suffix += 1
+            used.add(final)
+            self._metric_names[(view, name)] = final
 
     # -- datasets and fields -------------------------------------------------
 
@@ -186,7 +221,7 @@ class _Context:
             if f is not None:
                 fields.append(f)
             if f is not None and str(d.get("primary_key", "")).lower() == "yes":
-                pk.append(self.columns[(vname, d["name"])])
+                pk.append(d["name"])
         for d in v.get("dimension_groups", []):
             f = self._field(vname, d, group=True)
             if f is not None:
@@ -200,7 +235,7 @@ class _Context:
                 if k not in ("name", "dimensions", "dimension_groups", "measures",
                              "sql_table_name")}
         if rest:
-            ds["custom_extensions"] = [extension(rest)]
+            ds["nonportable_extensions"] = [extension(rest)]
         return ds
 
     def _source(self, v):
@@ -224,19 +259,57 @@ class _Context:
                                    "using the view name as source")
         return vname  # LookML defaults sql_table_name to the view name
 
+    def _raw_field_sql(self, vname, d, group):
+        if "sql" in d:
+            return clean_sql(d["sql"])
+        if not group and "case" in d:
+            return _case_to_sql(d["case"])
+        if not group and d.get("type") == "location":
+            raise UnresolvedReference("type: location has no sql expression")
+        if group and d.get("type") == "duration":
+            raise UnresolvedReference("dimension_group type: duration has no sql expression")
+        return "${TABLE}." + d["name"]
+
+    def _resolve_field_sql(self, vname, d, group):
+        name = d["name"]
+        key = (vname, name)
+        if not group and key in self._dim_sql:
+            return self._dim_sql[key]
+        if key in self._inlining_dims:
+            raise UnresolvedReference(f"dimension '{vname}.{name}' refers to itself")
+        self._inlining_dims.append(key)
+        try:
+            sql = self._raw_field_sql(vname, d, group)
+            expr_sql = rewrite_refs(sql, vname, qualify_self=False, resolve=self._inline_dim)
+        finally:
+            self._inlining_dims.pop()
+        if not group:
+            self._dim_sql[key] = expr_sql
+        return expr_sql
+
+    def _inline_dim(self, view, name):
+        """Inline same-view `${dimension}` references down to source-column SQL."""
+        if not self._inlining_dims or self._inlining_dims[-1][0] != view:
+            return None
+        d = self._dims.get((view, name))
+        if d is None:
+            return None
+        expr_sql = self._resolve_field_sql(view, d, group=False)
+        if re.fullmatch(r"[A-Za-z_]\w*", expr_sql):
+            return expr_sql
+        return f"({expr_sql})"
+
     def _field(self, vname, d, group):
         name = d["name"]
         scope = f"{vname}.{name}"
-        sql = clean_sql(d["sql"]) if "sql" in d else "${TABLE}." + name
         try:
-            expr_sql = rewrite_refs(sql, vname, qualify_self=False)
+            expr_sql = self._resolve_field_sql(vname, d, group)
         except UnresolvedReference as e:
             warn(scope, f"skipped: sql {e}")
             self.skipped.append({"entity": scope, "kind": "dimension_group" if group else "dimension",
                                  "reason": str(e), "definition": d})
             return None
-        plain = re.fullmatch(r"\$\{TABLE\}\.(\w+)", sql)
-        self.columns[(vname, name)] = plain.group(1) if plain else name
+        self.fields.setdefault(vname, set()).add(name)
 
         f = {"name": name, "expression": self._expr(expr_sql)}
         if d.get("description"):
@@ -250,7 +323,7 @@ class _Context:
         rest = {k: val for k, val in d.items()
                 if k not in ("name", "sql", "description", "label", "primary_key")}
         rest["kind"] = "dimension_group" if group else "dimension"
-        f["custom_extensions"] = [extension(rest)]
+        f["nonportable_extensions"] = [extension(rest)]
         return f
 
     # -- measures -> metrics -------------------------------------------------
@@ -275,7 +348,7 @@ class _Context:
             rest = {k: val for k, val in m.items()
                     if k not in ("name", "sql", "description")}
             rest.update({"kind": "measure", "view": vname, "measure": name})
-            out["custom_extensions"] = [extension(rest)]
+            out["nonportable_extensions"] = [extension(rest)]
             metrics.append(out)
         return metrics
 
@@ -343,7 +416,8 @@ class _Context:
         for field, value in pairs:
             ref_view, _, fname = field.rpartition(".")
             ref_view = ref_view or vname
-            if not _FILTER_LITERAL_RE.match(str(value)):
+            val_str = str(value).strip()
+            if not _FILTER_LITERAL_RE.match(val_str) or _LOOKER_SPECIAL_FILTER_RE.match(val_str):
                 raise UnresolvedReference(
                     f"filter '{field}: {value}' uses a Looker filter expression")
             if self.dim_types.get((ref_view, fname)) == "yesno":
@@ -354,6 +428,24 @@ class _Context:
             else:
                 terms.append(f"{ref_view}.{fname} = '{value}'")
         return " AND ".join(terms)
+
+
+def _case_to_sql(case_block):
+    """Compile a LookML `case:` block into a SQL `CASE WHEN ... END` expression."""
+    whens = case_block.get("whens") or []
+    if not whens:
+        raise UnresolvedReference("case block has no when clauses")
+    parts = ["CASE"]
+    for w in whens:
+        if "sql" not in w or "label" not in w:
+            raise UnresolvedReference("case when clause missing sql or label")
+        lbl = str(w["label"]).replace("'", "''")
+        parts.append(f"WHEN {clean_sql(w['sql'])} THEN '{lbl}'")
+    if "else" in case_block:
+        els = str(case_block["else"]).replace("'", "''")
+        parts.append(f"ELSE '{els}'")
+    parts.append("END")
+    return " ".join(parts)
 
 
 def _field_type(d, group):
@@ -449,17 +541,25 @@ def _join_to_relationship(explore, join, base, aliases, ctx):
             o_field, t_field = lf, rf
         else:
             o_field, t_field = rf, lf
-        from_cols.append(ctx.columns.get((other, o_field), o_field))
-        to_cols.append(ctx.columns.get((target, t_field), t_field))
+        from_cols.append(o_field)
+        to_cols.append(t_field)
     if other not in ctx.views:
         return f"view '{other}' is not defined in the project"
+    for col in from_cols:
+        if col not in ctx.fields.get(other, set()):
+            return f"join references undeclared field '{other}.{col}'"
+    for col in to_cols:
+        if col not in ctx.fields.get(target, set()):
+            return f"join references undeclared field '{target}.{col}'"
 
     if relationship == "one_to_many":
         frm, to, fc, tc = target, other, to_cols, from_cols
     else:  # many_to_one and one_to_one: the joined view is the one side
         frm, to, fc, tc = other, target, from_cols, to_cols
+    cardinality = "OneToOne" if relationship == "one_to_one" else "ManyToOne"
     return {"name": "", "from": frm, "to": to, "from_columns": fc, "to_columns": tc,
-            "custom_extensions": [extension({
+            "cardinality": cardinality,
+            "nonportable_extensions": [extension({
                 "explore": explore["name"], "join": join["name"],
                 "relationship": relationship,
                 **{k: join[k] for k in ("type", "required_joins", "fields") if k in join},

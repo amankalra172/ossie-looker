@@ -33,12 +33,13 @@ def by_name(items):
 
 
 def expr(item):
-    return item["expression"]["dialects"][0]["expression"]
+    e = item["expression"]
+    return e["sql"] if "sql" in e else e["nonportable_dialects"][0]["expression"]
 
 
 def ext(item):
-    (e,) = [e for e in item["custom_extensions"] if e["vendor_name"] == "LOOKER"]
-    return json.loads(e["data"])
+    (e,) = [e for e in item["nonportable_extensions"] if e["vendor_name"] == "LOOKER"]
+    return e["data"]
 
 
 def test_output_validates_against_ossie_schema(converted, schema):
@@ -48,7 +49,7 @@ def test_output_validates_against_ossie_schema(converted, schema):
 
 def test_model_header(converted):
     doc, _ = converted
-    assert doc["version"] == "0.2.0.dev0"
+    assert doc["version"] == "0.3.0.dev0"
     assert doc["name"] == "ecommerce"
     assert doc["description"] == "Line items with their order and customer"
 
@@ -165,15 +166,23 @@ explore: a { join: b { sql_on: ${a.k1} = ${b.k1} AND ${a.k2} = ${b.k2} ;; relati
 """})
     (rel,) = yaml.safe_load(out)["relationships"]
     assert (rel["from"], rel["to"]) == ("b", "a")  # many side is b
-    assert rel["from_columns"] == ["k1", "kk2"]  # underlying columns, not field names
+    assert rel["from_columns"] == ["k1", "k2"]  # declared Ossie field names
     assert rel["to_columns"] == ["k1", "k2"]
+    assert rel["cardinality"] == "ManyToOne"
 
 
 def test_dialect_option_tags_expressions():
     out = convert_looker_to_ossie(load_project(), dialect="BIGQUERY")
     doc = yaml.safe_load(out)
     assert {e["dialect"] for ds in doc["datasets"] for f in ds["fields"]
-            for e in f["expression"]["dialects"]} == {"BIGQUERY"}
+            for e in f["expression"]["nonportable_dialects"]} == {"BIGQUERY"}
+
+
+def test_ossie_sql_2026_dialect_writes_top_level_sql():
+    out = convert_looker_to_ossie({"v.view.lkml": "view: widgets { dimension: id { } }"},
+                                  dialect="OSSIE_SQL_2026")
+    ds = yaml.safe_load(out)["datasets"][0]
+    assert ds["fields"][0]["expression"] == {"sql": "id"}
 
 
 def test_model_name_override():
@@ -184,7 +193,7 @@ def test_view_defaults_source_to_view_name():
     out = convert_looker_to_ossie({"v.view.lkml": "view: widgets { dimension: id { } }"})
     ds = yaml.safe_load(out)["datasets"][0]
     assert ds["source"] == "widgets"
-    assert ds["fields"][0]["expression"]["dialects"][0]["expression"] == "id"
+    assert ds["fields"][0]["expression"]["nonportable_dialects"][0]["expression"] == "id"
 
 
 def test_refinements_are_not_applied_but_recorded():
@@ -212,3 +221,111 @@ def test_output_is_deterministic():
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         assert convert_looker_to_ossie(load_project()) == convert_looker_to_ossie(load_project())
+
+
+def test_aliased_pk_and_join_use_declared_field_names(schema):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        out = convert_looker_to_ossie({"m.model.lkml": """
+view: users {
+  dimension: user_id { primary_key: yes sql: ${TABLE}.id ;; }
+  measure: count { type: count }
+}
+view: orders {
+  dimension: order_id { primary_key: yes sql: ${TABLE}.id ;; }
+  dimension: user_id { sql: ${TABLE}.customer_id ;; }
+  measure: count { type: count }
+}
+explore: orders {
+  join: customer {
+    from: users
+    relationship: one_to_one
+    sql_on: ${orders.user_id} = ${customer.user_id} ;;
+  }
+}
+"""})
+    doc = yaml.safe_load(out)
+    assert list(Draft202012Validator(schema).iter_errors(doc)) == []
+    ds = by_name(doc["datasets"])
+    assert ds["users"]["primary_key"] == ["user_id"]
+    assert ds["orders"]["primary_key"] == ["order_id"]
+    rel = doc["relationships"][0]
+    assert rel["from_columns"] == ["user_id"]
+    assert rel["to_columns"] == ["user_id"]
+    assert rel["cardinality"] == "OneToOne"
+    assert expr(by_name(doc["metrics"])["orders_count"]) == "COUNT(orders.order_id)"
+
+
+def test_metric_name_collision_with_prefixed_name_is_disambiguated(schema):
+    out = convert_looker_to_ossie({"m.model.lkml": """
+view: orders {
+  dimension: id { primary_key: yes }
+  measure: count { type: count }
+  measure: orders_count { type: count }
+}
+view: users {
+  dimension: id { primary_key: yes }
+  measure: count { type: count }
+}
+"""})
+    doc = yaml.safe_load(out)
+    assert list(Draft202012Validator(schema).iter_errors(doc)) == []
+    names = [m["name"] for m in doc["metrics"]]
+    assert len(names) == len(set(names)) == 3
+    assert set(names) == {"orders_count", "orders_count_2", "users_count"}
+
+
+def test_relative_date_filter_and_non_sql_dimensions(schema):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        out = convert_looker_to_ossie({"v.view.lkml": """
+view: orders {
+  dimension: subtotal { type: number sql: ${TABLE}.subtotal_cents / 100.0 ;; }
+  dimension: gross { type: number sql: ${subtotal} * 1.19 ;; }
+  dimension: bucket {
+    type: string
+    case: {
+      when: { sql: ${TABLE}.status = 'ok' ;; label: "Done" }
+      else: "Other"
+    }
+  }
+  dimension: pin { type: location sql_latitude: ${TABLE}.lat ;; sql_longitude: ${TABLE}.lng ;; }
+  dimension_group: created { type: time datatype: date sql: ${TABLE}.created_at ;; }
+  dimension_group: dur { type: duration sql_start: ${TABLE}.a ;; sql_end: ${TABLE}.b ;; }
+  measure: recent_rev {
+    type: sum
+    sql: ${subtotal} ;;
+    filters: [created_date: "last 7 days"]
+  }
+}
+"""})
+    doc = yaml.safe_load(out)
+    assert list(Draft202012Validator(schema).iter_errors(doc)) == []
+    fields = by_name(doc["datasets"][0]["fields"])
+    assert expr(fields["gross"]) == "(subtotal_cents / 100.0) * 1.19"
+    assert expr(fields["bucket"]) == "CASE WHEN status = 'ok' THEN 'Done' ELSE 'Other' END"
+    assert "pin" not in fields
+    assert "dur" not in fields
+    assert "metrics" not in doc
+    msgs = "\n".join(str(w.message) for w in caught)
+    assert "last 7 days" in msgs
+    assert "orders.pin" in msgs
+    assert "orders.dur" in msgs
+
+
+def test_extends_and_explore_refinement_warn_and_preserve(schema):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        out = convert_looker_to_ossie({"m.model.lkml": """
+view: base { dimension: a { } }
+view: child { extends: [base] dimension: b { } }
+explore: child { }
+explore: +child { label: "Refined" }
+explore: child_vip { extends: [child] }
+"""})
+    doc = yaml.safe_load(out)
+    assert list(Draft202012Validator(schema).iter_errors(doc)) == []
+    msgs = "\n".join(str(w.message) for w in caught)
+    assert "view 'child'" in msgs and "extends" in msgs
+    assert "explore 'child_vip'" in msgs and "extends" in msgs
+    assert "explore 'child'" in msgs and "refinements" in msgs

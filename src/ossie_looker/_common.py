@@ -21,9 +21,10 @@ import json
 import re
 import warnings
 
-OSSIE_VERSION = "0.2.0.dev0"
+OSSIE_VERSION = "0.3.0.dev0"
 VENDOR = "LOOKER"
 DIALECT_ANSI = "ANSI_SQL"
+OSSIE_SQL_DIALECT = "OSSIE_SQL_2026"
 
 
 class ConversionError(Exception):
@@ -35,8 +36,8 @@ def warn(scope, msg):
 
 
 def extension(data):
-    """A `custom_extensions` entry carrying `data` for the LOOKER vendor."""
-    return {"vendor_name": VENDOR, "data": json.dumps(data, sort_keys=True)}
+    """A `nonportable_extensions` entry carrying `data` for the LOOKER vendor."""
+    return {"vendor_name": VENDOR, "data": json.loads(json.dumps(data, sort_keys=True, allow_nan=False))}
 
 
 def clean_sql(sql):
